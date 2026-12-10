@@ -1,0 +1,21 @@
+# Local build outputs
+.gradle/
+build/
+.cxx/
+.externalNativeBuild/
+captures/
+local.properties
+
+# APKs are built by the PICO Vibe Lab platform; never commit local artifacts.
+*.apk
+*.ap_
+*.aab
+
+# Secrets: Vibe Lab signs uniformly, no keystore belongs in this repository.
+keystore.properties
+*.jks
+*.keystore
+
+# OS junk
+Thumbs.db
+.DS_Store

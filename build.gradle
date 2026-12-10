@@ -1,0 +1,141 @@
+// PICO Vibe Lab submission build.
+// Pico-only, single Application module, single release APK.
+// APK signing is provided by the Vibe Lab platform: no keystore / signingConfig here.
+
+def OBOE_SDK_ROOT = file("${buildDir}/Oboe")
+
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.13.0'
+    }
+}
+
+allprojects {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+apply plugin: 'com.android.application'
+
+android {
+    namespace 'com.vrcam.osvplayer'
+
+    compileSdk 35
+
+    // Single source of truth for the app version.
+    //   versionCode = major*10000 + minor*100 + patch
+    def appVersionName = "1.33.0"
+    def appVersionParts = appVersionName.tokenize('.')
+    if (appVersionParts.size() != 3) {
+        throw new GradleException("versionName must be MAJOR.MINOR.PATCH, got '${appVersionName}'")
+    }
+    def appVersionCode = (appVersionParts[0] as int) * 10000 +
+                         (appVersionParts[1] as int) * 100 +
+                         (appVersionParts[2] as int)
+
+    defaultConfig {
+        applicationId "com.vrcam.osvplayer"
+        minSdk 26
+        targetSdk 35
+        versionCode appVersionCode
+        versionName appVersionName
+
+        externalNativeBuild {
+            cmake {
+                abiFilters "arm64-v8a"
+                arguments '-DANDROID_TOOLCHAIN=clang',
+                          '-DANDROID_STL=c++_shared',
+                          '-DVR_PLATFORM=PICO'
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            // No signingConfig: Vibe Lab signs the APK uniformly.
+        }
+        debug {
+            jniDebuggable true
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        prefab true
+    }
+
+    sourceSets {
+        main {
+            java.srcDirs    = ['app/java']
+            assets.srcDirs  = ['app/assets']
+            res.srcDirs     = ['app/res']
+            jni.srcDirs     = []
+            // Pico OpenXR loader + oboe are shipped as prebuilt binaries.
+            jniLibs.srcDirs = ['openxr_loader']
+            manifest.srcFile 'app/AndroidManifest.xml'
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            pickFirsts += ['lib/arm64-v8a/libopenxr_loader.so',
+                           'lib/arm64-v8a/liboboe.so']
+            excludes += ['lib/armeabi/**',
+                         'lib/armeabi-v7a/**',
+                         'lib/x86/**',
+                         'lib/x86_64/**']
+        }
+        resources {
+            excludes += ['META-INF/DEPENDENCIES',
+                         'META-INF/LICENSE',
+                         'META-INF/LICENSE.txt',
+                         'META-INF/NOTICE',
+                         'META-INF/NOTICE.txt']
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path "CMakeLists.txt"
+            version "3.22.1"
+        }
+    }
+}
+
+dependencies {
+    implementation fileTree(dir: 'openxr_loader', include: ['*.jar', '*.aar'])
+    // SMB client (public Maven). 0.11.5: stable signed-SMB2 auth.
+    implementation('com.hierynomus:smbj:0.11.5') {
+        exclude group: 'org.bouncycastle', module: 'bcprov-jdk15on'
+    }
+    implementation 'org.bouncycastle:bcprov-jdk15to18:1.78.1'
+    implementation 'org.slf4j:slf4j-nop:1.7.36'
+    // Share enumeration (NetShareEnum via SRVSVC)
+    implementation('com.rapid7.client:dcerpc:0.12.13') {
+        exclude group: 'com.hierynomus', module: 'smbj'
+        exclude group: 'org.bouncycastle', module: 'bcprov-jdk18on'
+        exclude group: 'com.google.guava', module: 'guava'
+    }
+    implementation 'com.google.guava:guava:31.1-android'
+}
+
+// Extract Oboe headers/prebuilt libs from the committed AAR into build/Oboe.
+task extractOboeSDK(type: Copy) {
+    def sourceFile = file("${projectDir}/libs/oboe-1.6.0.aar")
+    from zipTree(sourceFile)
+    into OBOE_SDK_ROOT
+}
+
+preBuild.dependsOn(extractOboeSDK)
