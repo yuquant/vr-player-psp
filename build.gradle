@@ -30,7 +30,7 @@ android {
 
     // Single source of truth for the app version.
     //   versionCode = major*10000 + minor*100 + patch
-    def appVersionName = "1.33.0"
+    def appVersionName = "1.34.0"
     def appVersionParts = appVersionName.tokenize('.')
     if (appVersionParts.size() != 3) {
         throw new GradleException("versionName must be MAJOR.MINOR.PATCH, got '${appVersionName}'")

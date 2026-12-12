@@ -120,6 +120,13 @@ public class VrActivity extends NativeActivity {
     public static final AtomicBoolean pendingPlayCurrent = new AtomicBoolean(false);
     /** After a successful HUD delete, launcher should refresh the folder listing. */
     public static final AtomicBoolean pendingBrowseReload = new AtomicBoolean(false);
+
+    /**
+     * Set when VR exits back to the launcher so the 2D browse window (hidden by
+     * LauncherActivity.launchVrNow on OS 6) is restored exactly once, and not by
+     * the extra onResume that fires while the VR session is still starting.
+     */
+    public static final AtomicBoolean returnedFromVr = new AtomicBoolean(false);
     /** Path removed by HUD delete — launcher drops it from folder playlists before next play. */
     public static volatile String pendingDeletedPath = null;
     /**
@@ -207,6 +214,8 @@ public class VrActivity extends NativeActivity {
 
     public void exitToLauncher() {
         runOnUiThread(() -> {
+            // Signal the launcher to restore its 2D window (hidden on OS 6 when VR began).
+            returnedFromVr.set(true);
             // Never finishAndRemoveTask(): it leaves Quest shell with a zombie process
             // that cannot relaunch until force-stop.
             Intent intent = new Intent(this, LauncherActivity.class);

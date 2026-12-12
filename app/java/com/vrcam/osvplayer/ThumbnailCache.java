@@ -4,7 +4,13 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.ImageFormat;
+import android.media.Image;
+import android.media.ImageReader;
+import android.media.MediaCodec;
 import android.media.MediaDataSource;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 import android.os.Build;
 import android.os.Handler;
@@ -27,6 +33,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -58,6 +66,12 @@ public final class ThumbnailCache {
     /** One retry only — repeated seeks were blocking the rest of the folder. */
     private static final int MAX_EXTRACT_ATTEMPTS = 2;
     private static final long RETRY_BASE_MS = 400L;
+    /**
+     * Only one MediaCodec 4K decode at a time. On PICO OS 6 mediaserver the
+     * parallel 3840x3840 HEVC decodes used by the 3-thread thumb pool can wedge
+     * the codec service; serialising keeps thumb extraction lightweight.
+     */
+    private static final Semaphore CODEC_GATE = new Semaphore(1);
 
     private final Context appCtx;
     private final File dir;
@@ -437,15 +451,22 @@ public final class ThumbnailCache {
             return extractStillFile(localPath);
         }
         MediaMetadataRetriever r = new MediaMetadataRetriever();
+        Bitmap b = null;
         try {
             r.setDataSource(localPath);
-            return pickFrame(r);
+            b = pickFrame(r);
         } catch (Exception e) {
             Log.w(TAG, "extract file failed: " + e.getMessage());
-            return null;
         } finally {
             releaseQuiet(r);
         }
+        if (b != null) return b;
+        // PICO OS 6 / Android 16: MediaMetadataRetriever's frame decoder cannot
+        // handle 4K HEVC (fisheye .osv / VR180 .mp4) — every option returns null
+        // with "all codecs failed to extract frame" in logcat. Fall back to a
+        // direct MediaCodec decode of a single frame, the same path the native
+        // player uses, which works on OS 6.
+        return extractFrameWithCodec(localPath);
     }
 
     static Bitmap extractFd(FileDescriptor fd) {
@@ -593,16 +614,210 @@ public final class ThumbnailCache {
     }
 
     private static Bitmap frameAt(MediaMetadataRetriever r, long timeUs) {
-        try {
-            if (Build.VERSION.SDK_INT >= 27) {
+        // PICO OS 6 / Android 16: getScaledFrameAtTime() routes through the codec's
+        // thumbnail_mode, which cannot decode 3840x3840 HEVC fisheye frames
+        // (logcat: "all codecs failed to extract frame" / "extractInternal error -38").
+        // That failure throws; a single outer catch would swallow it and skip the
+        // full-resolution getFrameAtTime() fallback entirely. Try each decode path
+        // independently so a broken scaled decoder cannot kill the whole thumbnail.
+        if (Build.VERSION.SDK_INT >= 27) {
+            try {
                 Bitmap scaled = r.getScaledFrameAtTime(
                         timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, DECODE_EDGE, DECODE_EDGE);
                 if (scaled != null) return scaled;
+            } catch (Throwable t) {
+                Log.w(TAG, "scaled frame failed: " + t);
             }
-            return r.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
-        } catch (Exception e) {
+        }
+        // Full-resolution decode: reliable on OS6 where thumbnail_mode is broken.
+        try {
+            Bitmap full = r.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+            if (full != null) return full;
+        } catch (Throwable t) {
+            Log.w(TAG, "full frame failed: " + t);
+        }
+        // Last resort: closest frame with no sync-option constraint.
+        try {
+            return r.getFrameAtTime();
+        } catch (Throwable t) {
+            Log.w(TAG, "fallback frame failed: " + t);
             return null;
         }
+    }
+
+    /**
+     * Decode one frame with MediaCodec directly. Used when MediaMetadataRetriever
+     * cannot decode 4K HEVC on PICO OS 6. Selects the first video track (an .osv
+     * has two HEVC tracks; either lens is fine for a thumbnail), seeks near the
+     * requested time, and renders one output frame into an ImageReader.
+     */
+    private static Bitmap extractFrameWithCodec(String path) {
+        boolean locked = false;
+        try {
+            locked = CODEC_GATE.tryAcquire(15, TimeUnit.SECONDS);
+            if (!locked) {
+                Log.w(TAG, "codec gate timeout " + path);
+                return null;
+            }
+            return extractFrameWithCodecLocked(path);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        } finally {
+            if (locked) CODEC_GATE.release();
+        }
+    }
+
+    private static Bitmap extractFrameWithCodecLocked(String path) {
+        MediaExtractor ex = new MediaExtractor();
+        MediaCodec codec = null;
+        ImageReader reader = null;
+        try {
+            ex.setDataSource(path);
+            int track = -1;
+            MediaFormat fmt = null;
+            for (int i = 0; i < ex.getTrackCount(); i++) {
+                MediaFormat f = ex.getTrackFormat(i);
+                String mime = f.getString(MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("video/")) {
+                    track = i;
+                    fmt = f;
+                    break;
+                }
+            }
+            if (track < 0 || fmt == null) return null;
+            int width = fmt.getInteger(MediaFormat.KEY_WIDTH);
+            int height = fmt.getInteger(MediaFormat.KEY_HEIGHT);
+            if (width <= 0 || height <= 0 || width > 8192 || height > 8192) return null;
+
+            ex.selectTrack(track);
+            long durUs = 0;
+            if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
+                durUs = fmt.getLong(MediaFormat.KEY_DURATION);
+            }
+            long seekUs = durUs > 0 ? (long) (durUs * 0.30) : 0L;
+            ex.seekTo(seekUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC);
+
+            String mime = fmt.getString(MediaFormat.KEY_MIME);
+            codec = MediaCodec.createDecoderByType(mime);
+            reader = ImageReader.newInstance(width, height,
+                    ImageFormat.YUV_420_888, 2);
+            codec.configure(fmt, reader.getSurface(), null, 0);
+            codec.start();
+
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            final long timeoutUs = 2_000_000L;
+            boolean inputEos = false;
+            boolean done = false;
+            int maxFrames = 0;
+            Bitmap result = null;
+            while (!done) {
+                // Feed decoded input.
+                if (!inputEos) {
+                    int inIdx = codec.dequeueInputBuffer(timeoutUs);
+                    if (inIdx >= 0) {
+                        java.nio.ByteBuffer in = codec.getInputBuffer(inIdx);
+                        int n = in == null ? 0 : ex.readSampleData(in, 0);
+                        if (n < 0) {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inputEos = true;
+                        } else {
+                            long pts = ex.getSampleTime();
+                            codec.queueInputBuffer(inIdx, 0, n, pts, 0);
+                            ex.advance();
+                        }
+                    }
+                }
+                int outIdx = codec.dequeueOutputBuffer(info, timeoutUs);
+                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED
+                        || outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    continue;
+                }
+                if (outIdx < 0) continue;
+                // Render this frame to the ImageReader surface.
+                codec.releaseOutputBuffer(outIdx, true);
+                Image img = reader.acquireLatestImage();
+                if (img != null) {
+                    try {
+                        Bitmap frame = imageToBitmap(img);
+                        if (frame != null && isUsefulFrame(frame)) {
+                            result = processFrame(frame);
+                            done = true;
+                        } else if (frame != null) {
+                            frame.recycle();
+                        }
+                    } finally {
+                        img.close();
+                    }
+                }
+                if (++maxFrames > 24) break; // don't spin through a whole clip
+                if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break;
+            }
+            if (result == null) Log.w(TAG, "codec frame: no usable frame " + path);
+            return result;
+        } catch (Throwable t) {
+            Log.w(TAG, "codec frame failed: " + t);
+            return null;
+        } finally {
+            if (codec != null) {
+                try { codec.stop(); } catch (Throwable ignored) {}
+                try { codec.release(); } catch (Throwable ignored) {}
+            }
+            if (reader != null) {
+                try { reader.close(); } catch (Throwable ignored) {}
+            }
+            ex.release();
+        }
+    }
+
+    /** Convert a YUV420 ImageReader frame into an RGB Bitmap, subsampled to a
+     *  bounded size so a 4K decode never allocates a 60 MB int[] for a thumb. */
+    private static Bitmap imageToBitmap(Image image) {
+        Image.Plane[] planes = image.getPlanes();
+        if (planes == null || planes.length < 3) return null;
+        int sw = image.getWidth();
+        int sh = image.getHeight();
+        if (sw <= 0 || sh <= 0) return null;
+        float scale = Math.min(1f, DECODE_EDGE / (float) Math.max(sw, sh));
+        int w = Math.max(1, Math.round(sw * scale));
+        int h = Math.max(1, Math.round(sh * scale));
+        int[] argb = new int[w * h];
+        java.nio.ByteBuffer yBuf = planes[0].getBuffer();
+        java.nio.ByteBuffer uBuf = planes[1].getBuffer();
+        java.nio.ByteBuffer vBuf = planes[2].getBuffer();
+        int yRow = planes[0].getRowStride();
+        int uRow = planes[1].getRowStride();
+        int vRow = planes[2].getRowStride();
+        int yPix = planes[0].getPixelStride();
+        int uPix = planes[1].getPixelStride();
+        int vPix = planes[2].getPixelStride();
+        for (int j = 0; j < h; j++) {
+            int sy = Math.min(sh - 1, Math.round(j / scale));
+            int yOff = sy * yRow;
+            int uvOff = (sy / 2) * uRow;
+            for (int i = 0; i < w; i++) {
+                int sx = Math.min(sw - 1, Math.round(i / scale));
+                int y = yBuf.get(yOff + sx * yPix) & 0xff;
+                int u = uBuf.get(uvOff + (sx / 2) * uPix) & 0xff;
+                int v = vBuf.get(uvOff + (sx / 2) * vPix) & 0xff;
+                int c = y - 16;
+                if (c < 0) c = 0;
+                int d = u - 128;
+                int e = v - 128;
+                int r = clamp255((298 * c + 409 * e + 128) >> 8);
+                int g = clamp255((298 * c - 100 * d - 208 * e + 128) >> 8);
+                int b = clamp255((298 * c + 516 * d + 128) >> 8);
+                argb[j * w + i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            }
+        }
+        Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        out.setPixels(argb, 0, w, 0, 0, w, h);
+        return out;
+    }
+
+    private static int clamp255(int v) {
+        return v < 0 ? 0 : (v > 255 ? 255 : v);
     }
 
     /** Reject solid black / near-empty decode failures. */

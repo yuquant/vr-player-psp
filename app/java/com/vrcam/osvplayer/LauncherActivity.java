@@ -1452,6 +1452,12 @@ public class LauncherActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // Only restore the 2D browse window after a real exit from VR. The extra
+        // onResume that fires while the XR session is still starting must NOT
+        // bring it back, otherwise the browse window floats over the video on OS 6.
+        if (VrActivity.returnedFromVr.getAndSet(false)) {
+            showBrowseWindowAfterVr();
+        }
         if (mThumbs != null) mThumbs.resumeAfterPlayback();
         refreshUsbSideNav();
         if (mDeferredDelete) return;
@@ -3932,6 +3938,47 @@ public class LauncherActivity extends Activity {
         Intent intent = new Intent(this, VrActivity.class);
         intent.putExtra(VrActivity.EXTRA_VIDEO_PATH, VrActivity.videoPath);
         startActivity(intent);
+        // PICO OS 5 (Android 10) hides the 2D launcher automatically once the VR
+        // session takes over the compositor — do NOT finish it there (see
+        // hideBrowseWindowForVr). OS 6+ has no such handoff and needs the manual hide.
+        hideBrowseWindowForVr();
+    }
+
+    /**
+     * Remove the 2D browse window while a VR session owns the display, on OS 6+ only.
+     *
+     * On OS 6 (API 30+) the system keeps compositing the 2D window over the XR
+     * frame, and even View.GONE leaves the Window's surface (and its last frame)
+     * visible, so finishing the activity is the only way to hide it.
+     *
+     * On OS 5 / Android 10 (API 29, PICO 4) the system already drops the 2D layer.
+     * Finishing here destroys the task's root/LAUNCHER activity: then
+     * VrActivity.exitToLauncher()'s CLEAR_TOP|SINGLE_TOP can no longer bring the
+     * root back, and the native loop's 1500ms force-finish (main.cpp) tears down
+     * the now-empty task — pressing B quits the whole app instead of returning to
+     * browse. Keeping the activity merely stopped in the task restores the
+     * pre-OS6 behaviour, which worked correctly on PICO 4.
+     */
+    private void hideBrowseWindowForVr() {
+        if (Build.VERSION.SDK_INT < 30) {
+            android.util.Log.i("OsvLauncher", "OS5: keep browse window (system hides 2D layer)");
+            return;
+        }
+        android.util.Log.i("OsvLauncher", "finish browse window for VR");
+        finish();
+    }
+
+    /** Restore the 2D browse window when returning from VR. */
+    private void showBrowseWindowAfterVr() {
+        try {
+            android.view.View decor = getWindow().getDecorView();
+            if (decor != null && decor.getVisibility() != android.view.View.VISIBLE) {
+                android.util.Log.i("OsvLauncher", "show browse window (VISIBLE)");
+                decor.setVisibility(android.view.View.VISIBLE);
+            }
+        } catch (Throwable t) {
+            android.util.Log.w("OsvLauncher", "show browse window: " + t);
+        }
     }
 
     /**
