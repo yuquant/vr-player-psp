@@ -29,6 +29,68 @@ import javax.net.SocketFactory;
 public final class SmbNetwork {
     private static final String TAG = "OsvSmbNet";
 
+    /** smbj / SMB default TCP port, used when the user types just a host. */
+    public static final int DEFAULT_SMB_PORT = 445;
+
+    /**
+     * Host as entered by the user split into the address smbj connects to and the
+     * TCP port. {@code "192.168.3.20:4450"} → address {@code 192.168.3.20},
+     * port 4450; {@code "192.168.3.20"} → same address, port 445.
+     * The original string is kept everywhere else (credentials, favorites,
+     * browse state, path bar) so custom-port hosts stay distinct entries.
+     */
+    public static final class HostPort {
+        public final String address;
+        public final int port;
+
+        HostPort(String address, int port) {
+            this.address = address;
+            this.port = port;
+        }
+    }
+
+    /** Parse {@code host[:port]}; also tolerates smb:// prefix, [IPv6] and IPv6 literals. */
+    public static HostPort parseHostPort(String raw) {
+        String value = raw == null ? "" : raw.trim();
+        if (value.regionMatches(true, 0, "smb://", 0, 6)) value = value.substring(6);
+        int slash = value.indexOf('/');
+        if (slash >= 0) value = value.substring(0, slash);
+        if (slash == 0 || value.isEmpty()) return new HostPort("", DEFAULT_SMB_PORT);
+
+        String address = value;
+        int port = DEFAULT_SMB_PORT;
+        if (value.charAt(0) == '[') {
+            // Bracketed IPv6 literal, optionally followed by :port.
+            int close = value.indexOf(']');
+            if (close > 0) {
+                address = value.substring(1, close);
+                if (close + 1 < value.length() && value.charAt(close + 1) == ':') {
+                    port = parsePort(value.substring(close + 2));
+                }
+            }
+        } else {
+            int colon = value.indexOf(':');
+            // Exactly one colon means host:port. Bare IPv6 has several colons
+            // and must stay untouched (default port).
+            if (colon >= 0 && colon == value.lastIndexOf(':')) {
+                address = value.substring(0, colon);
+                port = parsePort(value.substring(colon + 1));
+            }
+        }
+        if (address.isEmpty()) address = value;
+        return new HostPort(address, port);
+    }
+
+    private static int parsePort(String suffix) {
+        if (suffix == null || suffix.isEmpty()) return DEFAULT_SMB_PORT;
+        try {
+            int p = Integer.parseInt(suffix);
+            if (p > 0 && p <= 65535) return p;
+        } catch (NumberFormatException ignored) {
+        }
+        return DEFAULT_SMB_PORT;
+    }
+
     private static final AtomicReference<Network> WIFI = new AtomicReference<>();
     private static final AtomicReference<InetAddress> WIFI_IPV4 = new AtomicReference<>();
     private static ConnectivityManager.NetworkCallback sKeepWifiCb;

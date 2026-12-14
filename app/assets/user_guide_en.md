@@ -23,7 +23,8 @@
 | Favorite | Double-tap trigger, or heart in browser |
 | Mark a short | While playing, hold the trigger still for ~0.5 s; release to save (red heart pulses at lower right) |
 | Delete a short | Long-press a red range on the HUD scrubber, then aim at Delete; or Shorts card ⋮ → Delete |
-| Browse shorts | Left "Shorts" tab; covers are each clip's opening frame, tap to play that range (pauses at the clip end) |
+| Browse shorts | Left "Shorts" tab; covers are each clip's opening frame, tap to play that range |
+| Loop / auto-next | Leftmost arrow button on the HUD: with "1" = repeat the current video or clip, without "1" = play the next one (last clip wraps to the first). Tap to toggle |
 | Rebuild index | Settings → Rebuild video index (re-link shorts after moving/renaming videos) |
 | Delete | Browser: ⋮ → Delete, or Select → Delete; playback: HUD ⋮ → Delete, then aim at Delete in the headset prompt to confirm |
 | Exit playback / go up | B button |

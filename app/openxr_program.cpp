@@ -794,12 +794,22 @@ struct OpenXrProgram : IOpenXrProgram {
      * DSC/DSI margin. Locking to the default 72 Hz steady state removes the
      * artifacts even though DisplaySyncGate still probes 90 Hz briefly. Pico 4
      * never enters a 90 Hz steady state, so it is unaffected.
+     *
+     * The same lock also covers the pre-decode window (contentFps == 0) on the
+     * READY/FOCUSED path: ChooseRefreshHz()'s <10 fps fallback used to pick 90 Hz
+     * and hold it for the first seconds until the real fps arrived.
      */
     bool NeedsRefreshLock(const std::vector<float>& rates, float contentFps) const {
 #if defined(VR_PLATFORM_QUEST)
         const bool heavyFisheye = m_options.VideoMode == "200-FISHEYE-TB" ||
                                   m_options.VideoMode == "190-FISHEYE";
-        if (!heavyFisheye || contentFps < 10.f) return false;
+        if (!heavyFisheye) return false;
+        // Session READY/FOCUSED call RequestDisplayRefresh() before the decoder
+        // reports fps (contentFps == 0). ChooseRefreshHz() would then fall back to
+        // 90 Hz and hold it for the first seconds — the exact steady state that
+        // produces the OSV snow/stripe artifact. These modes are 50 fps fisheye by
+        // definition, so lock the lowest rate until the real fps is known.
+        if (contentFps < 10.f) return true;
         for (float r : rates) {
             // Only modes ChooseRefreshHz() actually considers for fisheye (<= 90 Hz).
             if (r < 60.f || r > 90.f) continue;

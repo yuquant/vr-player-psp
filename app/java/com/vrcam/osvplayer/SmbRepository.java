@@ -69,7 +69,11 @@ public final class SmbRepository {
     private SMBClient playClient;
     private Connection playConnection;
     private Session playSession;
+    /** Host exactly as entered (may be "ip:port"); identity for credentials/favorites/state. */
     private String host;
+    /** Address + TCP port used by smbj, split from {@link #host}. */
+    private String address;
+    private int port = SmbNetwork.DEFAULT_SMB_PORT;
     private String username;
     private String password = "";
     private String domain = "";
@@ -126,14 +130,19 @@ public final class SmbRepository {
     public void connect(String host, String username, String password, String domain) throws IOException {
         synchronized (lock) {
             closeSocketsLocked();
-            this.host = host.trim();
+            this.host = host != null ? host.trim() : "";
+            // Manual add accepts "ip:port" in the same host field; keep the raw
+            // string as the identity and only split it for the TCP connection.
+            SmbNetwork.HostPort hp = SmbNetwork.parseHostPort(this.host);
+            this.address = hp.address;
+            this.port = hp.port;
             this.username = username != null ? username.trim() : "";
             this.password = password != null ? password : "";
             this.domain = domain != null ? domain.trim() : "";
             this.sessionWanted = true;
             try {
                 client = new SMBClient(browseConfig());
-                connection = client.connect(this.host);
+                connection = client.connect(this.address, this.port);
                 AuthenticationContext auth = new AuthenticationContext(
                         this.username, this.password.toCharArray(), this.domain);
                 session = connection.authenticate(auth);
@@ -145,7 +154,8 @@ public final class SmbRepository {
                 if (maxReadSize <= 0) maxReadSize = 1024 * 1024;
                 // Browse pipe uses 1MB; play session may still negotiate up to 8MB
                 playMaxReadSize = Math.min(8 * 1024 * 1024, Math.max(maxReadSize, 1024 * 1024));
-                Log.i(TAG, "connected to " + this.host + " as " + this.username
+                Log.i(TAG, "connected to " + this.address + ":" + this.port
+                        + " as " + this.username
                         + " browseMaxRead=" + maxReadSize
                         + " dialect=" + connection.getNegotiatedProtocol().getDialect());
             } catch (IOException e) {
@@ -164,7 +174,7 @@ public final class SmbRepository {
         closePlayLocked();
         Log.i(TAG, "creating play session to " + this.host);
         playClient = new SMBClient(playConfig());
-        playConnection = playClient.connect(this.host);
+        playConnection = playClient.connect(this.address, this.port);
         playSession = playConnection.authenticate(new AuthenticationContext(
                 this.username, this.password.toCharArray(), this.domain));
         try {
@@ -212,6 +222,11 @@ public final class SmbRepository {
 
     public String getHost() {
         return host;
+    }
+
+    /** TCP port chosen for the current host (445 unless "ip:port" was entered). */
+    public int getPort() {
+        return port;
     }
 
     public void disconnect() {
@@ -677,19 +692,21 @@ public final class SmbRepository {
         com.hierynomus.smbj.share.File file = null;
         try {
             String h;
+            int p;
             String u;
             String pw;
             String d;
             synchronized (lock) {
                 ensureSession();
-                h = this.host;
+                h = this.address;
+                p = this.port;
                 u = this.username;
                 pw = this.password;
                 d = this.domain;
             }
             AuthenticationContext auth = new AuthenticationContext(u, pw.toCharArray(), d);
             c = new SMBClient(cfg);
-            conn = c.connect(h);
+            conn = c.connect(h, p);
             sess = conn.authenticate(auth);
             try {
                 int mr = conn.getNegotiatedProtocol().getMaxReadSize();

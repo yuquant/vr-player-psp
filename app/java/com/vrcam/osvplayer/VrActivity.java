@@ -1155,15 +1155,46 @@ public class VrActivity extends NativeActivity {
         playQueueIndex = -1;
         if (osvEntries == null || osvEntries.isEmpty() || current == null) return;
         playQueue.addAll(osvEntries);
+        playQueueIndex = indexInPlayQueue(current);
+        Log.i(TAG, "playQueue size=" + playQueue.size() + " index=" + playQueueIndex);
+    }
+
+    /** Position of {@code entry} in {@link #playQueue}; -1 when absent. */
+    private static int indexInPlayQueue(BrowserEntry entry) {
+        if (entry == null) return -1;
         for (int i = 0; i < playQueue.size(); i++) {
             BrowserEntry e = playQueue.get(i);
-            if (e.path != null && e.path.equals(current.path) && e.size == current.size
-                    && e.smb == current.smb) {
-                playQueueIndex = i;
-                break;
+            if (e == null || e.path == null || !e.path.equals(entry.path)
+                    || e.size != entry.size || e.smb != entry.smb) {
+                continue;
             }
+            return i;
         }
-        Log.i(TAG, "playQueue size=" + playQueue.size() + " index=" + playQueueIndex);
+        return -1;
+    }
+
+    /**
+     * Continue the in-memory queue instead of rebuilding it from the browse list.
+     *
+     * <p>HUD prev/next, delete → autoplay and the Shorts feed hand off by closing VR and
+     * letting Launcher open the adjacent file. On Quest (SDK 34) the browse activity was
+     * finished when VR began, so Launcher comes back as a brand-new instance whose
+     * async folder scan ({@code mLastOsvPlaylist}) is still empty when it consumes the
+     * handoff. Rebuilding from that empty list used to clear {@link #playQueue} and leave
+     * {@link #playQueueIndex} at -1 — the next video still played (it opens by path) but
+     * the HUD prev/next buttons stayed disabled for the whole session. Keeping the queue
+     * and only moving the marker keeps both buttons (and their neighbours) correct.
+     *
+     * @return false when the entry is not part of the current queue; the caller should
+     *         rebuild it the normal way (no adjacent item exists, so buttons stay off)
+     */
+    public static boolean keepPlayQueueFor(BrowserEntry entry) {
+        if (playQueue.isEmpty()) return false;
+        final int idx = indexInPlayQueue(entry);
+        if (idx < 0) return false;
+        playQueueIndex = idx;
+        Log.i(TAG, "playQueue kept size=" + playQueue.size() + " index=" + playQueueIndex);
+        return true;
     }
 
     public static native void nativeSnapPlaybackClock();

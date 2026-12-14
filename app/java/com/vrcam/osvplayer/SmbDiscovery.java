@@ -168,6 +168,9 @@ public final class SmbDiscovery {
                     String mid = k.substring("smb_cred_".length(), k.length() - "_user".length());
                     if (mid.matches("\\d+\\.\\d+\\.\\d+\\.\\d+")) {
                         set.add(mid);
+                    } else if (mid.matches("\\d+\\.\\d+\\.\\d+\\.\\d+_\\d{1,5}")) {
+                        // sanitize() turns the ":" of "ip:port" into "_".
+                        set.add(mid.replaceFirst("_(\\d{1,5})$", ":$1"));
                     }
                 }
             }
@@ -176,7 +179,8 @@ public final class SmbDiscovery {
     }
 
     /**
-     * TCP/445 open with the same Wi‑Fi bind path as {@link #scan}.
+     * TCP port of {@code host} open with the same Wi‑Fi bind path as {@link #scan}.
+     * {@code host} may be "ip:port" from a manual add; otherwise SMB_PORT (445).
      * Slightly longer timeout than a full LAN sweep so slow NAS still count.
      */
     public static boolean isSmbOpen(Context context, String host) {
@@ -185,13 +189,15 @@ public final class SmbDiscovery {
 
     public static boolean isSmbOpen(Context context, String host, int timeoutMs) {
         if (host == null || host.isEmpty()) return false;
+        SmbNetwork.HostPort hp = SmbNetwork.parseHostPort(host);
+        if (hp.address.isEmpty()) return false;
         SmbNetwork.bindProcessToWifi(context);
         Network net = SmbNetwork.wifiNetwork();
         InetAddress local = SmbNetwork.wifiIpv4();
         String localIp = local != null ? local.getHostAddress() : null;
         int ms = Math.max(200, timeoutMs);
-        if (localIp != null && tryOpen(null, localIp, host, SMB_PORT, ms)) return true;
-        if (net != null && tryOpen(net, null, host, SMB_PORT, ms)) return true;
+        if (localIp != null && tryOpen(null, localIp, hp.address, hp.port, ms)) return true;
+        if (net != null && tryOpen(net, null, hp.address, hp.port, ms)) return true;
         return false;
     }
 
